@@ -10,6 +10,7 @@
 # 读一页: i2ctransfer -y 0 w2@0x57 0x00 <addrH> <addrL> r16@0x57
 #
 # 注意: SSID/密码按 ASCII 处理(单字节)。非 ASCII 字符会算错长度。
+# 注意: 每页写后有写周期，失败会自动重试（page_write）。
 
 BUS="${NFC_BUS:-0}"
 ADDR="${NFC_ADDR:-0x57}"
@@ -135,6 +136,25 @@ build() {
 	return 0
 }
 
+# 写一页（带重试）。EEPROM 写完一页需要写周期，期间芯片会 NAK，
+# 所以失败后等一拍再重试，而不是直接放弃。
+page_write() {
+	local ah="$1" al="$2"
+	shift 2
+	local try=0
+	while [ "$try" -lt 5 ]; do
+		if i2ctransfer -y "$BUS" w18@"$ADDR" \
+			0x$(printf '%02x' "$ah") 0x$(printf '%02x' "$al") \
+			"$@" 2>/dev/null; then
+			return 0
+		fi
+		try=$((try + 1))
+		sleep 1
+	done
+	log "write failed at 0x$(printf '%02x%02x' "$ah" "$al") after $try tries"
+	return 1
+}
+
 write_tag() {
 	local addr ah al args n
 	addr=$BASE
@@ -152,19 +172,16 @@ write_tag() {
 			n=$((n + 1))
 		done
 		ah=$((addr >> 8)); al=$((addr & 0xff))
-		i2ctransfer -y "$BUS" w18@"$ADDR" 0x$(printf '%02x' $ah) 0x$(printf '%02x' $al) $args 2>/dev/null || {
-			log "write failed at addr 0x$(printf '%02x%02x' $ah $al)"
-			return 1
-		}
+		page_write "$ah" "$al" $args || return 1
 		addr=$((addr + 16))
 	done
 
 	# 清空后续整页到 END
 	while [ $addr -lt $END ]; do
 		ah=$((addr >> 8)); al=$((addr & 0xff))
-		i2ctransfer -y "$BUS" w18@"$ADDR" 0x$(printf '%02x' $ah) 0x$(printf '%02x' $al) \
+		page_write "$ah" "$al" \
 			0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 \
-			0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 2>/dev/null || return 1
+			0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 || return 1
 		addr=$((addr + 16))
 	done
 	return 0
@@ -173,8 +190,14 @@ write_tag() {
 verify_tag() {
 	local want got
 	want=$(printf '%s' "$1" | cut -d' ' -f2-6)
-	got=$(i2ctransfer -y "$BUS" w2@"$ADDR" 0x00 0x10 r5@"$ADDR" 2>/dev/null)
-	[ "$want" = "$got" ]
+	local try=0
+	while [ "$try" -lt 5 ]; do
+		got=$(i2ctransfer -y "$BUS" w2@"$ADDR" 0x00 0x10 r5@"$ADDR" 2>/dev/null)
+		[ "$want" = "$got" ] && return 0
+		try=$((try + 1))
+		sleep 1
+	done
+	return 1
 }
 
 main() {
